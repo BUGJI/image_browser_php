@@ -10,12 +10,21 @@
  * 访问：http://你的地址/admin.php
  */
 
-session_start();
-
 require_once __DIR__ . '/env.php';
+require_once __DIR__ . '/lib/fs.php';
+require_once __DIR__ . '/lib/security.php';
+require_once __DIR__ . '/lib/sync.php';
+require_once __DIR__ . '/lib/webdav.php';
+
+ib_session_start();
+
 $env = loadEnv();
 $adminToken = $env['ADMIN_TOKEN'] ?? '';
 $cacheDir = __DIR__ . '/webp_cache';
+$manifestFile = __DIR__ . '/.sync_manifest.json';
+$reportFile = __DIR__ . '/.sync_reconcile.json';
+$runLockFile = __DIR__ . '/.sync_run.lock';
+$manifestLockFile = __DIR__ . '/.sync_manifest.lock';
 
 // 图片根目录缺失时自动创建
 if (!is_dir($cacheDir)) {
@@ -30,24 +39,54 @@ $isWebdav = ($storageMode !== 'local');
 if ($adminToken === '' || $adminToken === 'change_me_to_a_long_random_string') {
     $fatal = '未配置 ADMIN_TOKEN，请在 .env 中设置一个强随机口令（参考 .env.example）。';
 }
+$tokenConfigured = !isset($fatal);
+$insecureTls = ib_webdav_insecure_enabled($env);
+
+// ---------- 会话超时校验 ----------
+$authState = ib_session_validate_admin();
+$loginError = '';
+if ($authState === 'expired' || !empty($_SESSION['_auth_expired'])) {
+    $loginError = '会话已过期，请重新登录';
+    unset($_SESSION['_auth_expired']);
+}
+ib_csrf_token();
 
 // ---------- 处理登录 / 登出 ----------
-$loginError = '';
 $isLogin = false;
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
-    if ($_POST['action'] === 'login') {
-        if (hash_equals($adminToken, $_POST['token'] ?? '')) {
-            $_SESSION['admin_authed'] = true;
-            $isLogin = true;
+    $postAction = (string)$_POST['action'];
+    if ($postAction === 'login') {
+        if (!ib_csrf_verify($_POST['csrf'] ?? '')) {
+            $loginError = '页面已过期，请刷新后重试';
+        } elseif (!$tokenConfigured) {
+            $loginError = '后台口令未正确配置';
         } else {
-            $loginError = '口令错误';
+            $ip = ib_client_ip();
+            ib_login_throttle_delay($ip);
+            if (hash_equals($adminToken, (string)($_POST['token'] ?? ''))) {
+                ib_session_mark_admin();
+                ib_login_throttle_clear($ip);
+                $isLogin = true;
+                $loginError = '';
+            } else {
+                ib_login_throttle_record_failure($ip);
+                $loginError = '口令错误';
+            }
         }
-    } elseif ($_POST['action'] === 'logout') {
-        unset($_SESSION['admin_authed']);
+    } elseif ($postAction === 'logout') {
+        if (ib_csrf_verify($_POST['csrf'] ?? '')) {
+            ib_session_logout();
+            ib_session_start();
+            ib_csrf_token();
+            $loginError = '';
+        } else {
+            $loginError = 'CSRF 校验失败，请刷新页面重试';
+        }
     }
 }
 
 $authed = !empty($_SESSION['admin_authed']);
+$csrfToken = ib_csrf_token();
 
 // ---------- 缓存状态 ----------
 $cacheFiles = [
@@ -109,8 +148,7 @@ $actionMsg = '';
 $actionOk = false;
 if ($authed && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && !in_array($_POST['action'], ['login', 'logout'], true)) {
     $act = $_POST['action'];
-    $csrf = $_POST['csrf'] ?? '';
-    if (!hash_equals($_SESSION['csrf'] ?? '', $csrf)) {
+    if (!ib_csrf_verify($_POST['csrf'] ?? '')) {
         $actionMsg = 'CSRF 校验失败，请刷新页面重试';
     } else {
         switch ($act) {
@@ -122,11 +160,29 @@ if ($authed && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) 
             case 'rebuild_tree':
                 // 强制重建目录树：清缓存后调 getTree&refresh=true 立即重建
                 @unlink(__DIR__ . '/.folder_tree_cache.json');
-                $scheme = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') ? 'https' : 'http';
+                $scheme = ib_is_https() ? 'https' : 'http';
                 $base = $scheme . '://' . ($_SERVER['HTTP_HOST'] ?? 'localhost') . rtrim(dirname($_SERVER['SCRIPT_NAME']), '/');
                 $resp = @file_get_contents($base . '/api.php?action=getTree&refresh=true');
                 $actionMsg = $resp !== false ? '目录树已强制重建' : '缓存已清空（但自动重建请求失败，请手动刷新页面触发）';
                 $actionOk = $resp !== false;
+                break;
+            case 'cleanup_manifest':
+                // 仅清理最近完整扫描报告中的孤立 manifest 条目，不删除本地图片
+                $runLock = ib_lock_acquire($runLockFile, false, LOCK_EX);
+                if (!$runLock) {
+                    $actionMsg = '同步任务正在运行，请等待结束后再清理孤立 manifest 条目';
+                } else {
+                    $res = ib_cleanup_orphan_manifest($manifestFile, $reportFile, $manifestLockFile);
+                    ib_lock_release($runLock);
+                    if (!$res['ok']) {
+                        $actionMsg = $res['error'];
+                    } else {
+                        $actionOk = true;
+                        $actionMsg = $res['removed'] > 0
+                            ? '已清理 ' . $res['removed'] . ' 条孤立 manifest 条目（未删除本地图片）'
+                            : '没有需要清理的孤立 manifest 条目';
+                    }
+                }
                 break;
         }
         // 操作后刷新状态
@@ -134,9 +190,14 @@ if ($authed && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) 
     }
 }
 
-// CSRF token
-if (empty($_SESSION['csrf'])) $_SESSION['csrf'] = bin2hex(random_bytes(16));
-$csrfToken = $_SESSION['csrf'];
+$csrfToken = ib_csrf_token();
+
+// 最近一次完整扫描对账报告（Admin 展示 / 清理依据）
+$reconcileReport = null;
+if ($isWebdav && is_file($reportFile)) {
+    $r = ib_read_json($reportFile);
+    if (is_array($r)) $reconcileReport = $r;
+}
 
 // ---------- 工具函数 ----------
 function fmtSize($b) {
@@ -159,6 +220,7 @@ function h($s) { return htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8'); }
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="csrf-token" content="<?= h($csrfToken) ?>">
 <title>Admin · 图片浏览器</title>
 <style>
 body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#0f172a;color:#e2e8f0;margin:0;padding:24px;min-height:100vh;}
@@ -199,7 +261,7 @@ th{color:#94a3b8;font-weight:600;font-size:12px;}
 .sync-stats{display:flex;gap:18px;flex-wrap:wrap;font-size:13px;color:#94a3b8;margin-top:8px;}
 .sync-stats b{color:#e2e8f0;}
 .sync-form label{display:block;font-size:13px;color:#94a3b8;margin:10px 0 4px;}
-.sync-form input[type=text]{width:100%;box-sizing:border-box;padding:8px 10px;border-radius:8px;border:1px solid #475569;background:#0f172a;color:#e2e8f0;font-size:13px;font-family:monospace;}
+.sync-form input[type=text],.sync-form select{width:100%;box-sizing:border-box;padding:8px 10px;border-radius:8px;border:1px solid #475569;background:#0f172a;color:#e2e8f0;font-size:13px;font-family:monospace;}
 .sync-form .row2{display:flex;gap:12px;}
 .sync-form .row2>div{flex:1;}
 .sync-log{background:#0f172a;border-radius:8px;padding:10px 12px;font-size:12px;font-family:monospace;color:#94a3b8;margin-top:10px;max-height:160px;overflow-y:auto;white-space:pre-wrap;word-break:break-all;}
@@ -234,6 +296,7 @@ th{color:#94a3b8;font-weight:600;font-size:12px;}
     <?php if ($loginError): ?><div class="msg err"><?= h($loginError) ?></div><?php endif; ?>
     <form method="post">
         <input type="hidden" name="action" value="login">
+        <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
         <input type="password" name="token" placeholder="管理口令" autofocus>
         <button type="submit">登 录</button>
     </form>
@@ -253,6 +316,7 @@ th{color:#94a3b8;font-weight:600;font-size:12px;}
         <span class="badge <?= $isWebdav ? 'ok' : 'none' ?>"><?= $isWebdav ? 'WebDAV' : '本地原图' ?></span>
         <form method="post" style="display:inline">
             <input type="hidden" name="action" value="logout">
+            <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
             <button type="submit" class="btn btn-ghost">退出登录</button>
         </form>
     </div>
@@ -319,6 +383,11 @@ th{color:#94a3b8;font-weight:600;font-size:12px;}
         从远程 WebDAV（<code><?= h($env['WEBDAV_BASE_URL'] ?? '(未配置)') ?></code>）拉取图片 → 等比缩放 → 压缩 webp 存入 <code>webp_cache</code>。
         图片命名 <code>xxx.png.webp</code>（原文件名+后缀+.webp），gif/md/txt 原样复制。
     </div>
+    <?php if ($insecureTls): ?>
+    <div class="msg warn" style="display:block;margin-bottom:12px;">
+        ⚠️ 已开启 <code>WEBDAV_INSECURE_TLS</code>：当前会跳过 WebDAV TLS 证书校验，仅建议在受控的开发/自签证书环境中临时使用，生产环境请关闭。
+    </div>
+    <?php endif; ?>
 
     <div class="sync-form">
         <div class="row2">
@@ -341,13 +410,55 @@ th{color:#94a3b8;font-weight:600;font-size:12px;}
                 <input type="text" id="sync_max_width" placeholder="300">
             </div>
         </div>
+        <div class="row2">
+            <div>
+                <label>远端删除处理策略（默认仅报告，不删除本地文件）</label>
+                <select id="sync_deletion_policy">
+                    <option value="report">仅报告（推荐，不改动本地与 manifest）</option>
+                    <option value="prune_manifest">自动清理 manifest 条目（保留本地图片）</option>
+                    <option value="delete_local">清理 manifest 并删除本地图片（危险）</option>
+                </select>
+            </div>
+            <div></div>
+        </div>
         <div style="margin-top:12px;">
             <button class="btn btn-primary" id="btn_save_cfg">💾 保存配置</button>
             <button class="btn btn-primary" id="btn_start">▶ 增量同步</button>
             <button class="btn btn-danger" id="btn_full">⏺ 全量同步</button>
             <button class="btn btn-danger" id="btn_cancel" style="display:none;">⏹ 取消</button>
+            <form method="post" style="display:inline" onsubmit="return confirm('仅从同步 manifest 中移除远端已不存在的条目，不会删除本地图片。确定清理？')">
+                <input type="hidden" name="action" value="cleanup_manifest">
+                <input type="hidden" name="csrf" value="<?= h($csrfToken) ?>">
+                <button type="submit" class="btn btn-ghost">🧹 清理孤立 manifest 条目</button>
+            </form>
         </div>
     </div>
+
+    <?php if (is_array($reconcileReport)): ?>
+    <div class="tip" style="margin-top:12px;">
+        💡 <strong>最近一次完整扫描对账</strong>
+        <?php if (!empty($reconcileReport['generated_at'])): ?>（<?= h(date('Y-m-d H:i:s', (int)$reconcileReport['generated_at'])) ?>）<?php endif; ?>：
+        新增 <b><?= (int)($reconcileReport['counts']['new'] ?? 0) ?></b> ·
+        变化 <b><?= (int)($reconcileReport['counts']['changed'] ?? 0) ?></b> ·
+        远端缺失 <b><?= (int)($reconcileReport['counts']['missing'] ?? 0) ?></b> ·
+        未变 <b><?= (int)($reconcileReport['counts']['unchanged'] ?? 0) ?></b>
+        <?php if (!empty($reconcileReport['last_pruned_at'])): ?>
+            · 已清理孤立条目 <b><?= (int)($reconcileReport['pruned_missing_total'] ?? 0) ?></b>
+        <?php endif; ?>
+        <?php if (!empty($reconcileReport['missing']) && is_array($reconcileReport['missing'])): ?>
+            <div style="margin-top:8px;color:#fcd34d;">远端已不存在（默认仅报告，不自动删除本地文件）：</div>
+            <div class="sync-log" style="max-height:120px;"><?php
+                $missingPreview = array_slice($reconcileReport['missing'], 0, 50);
+                foreach ($missingPreview as $mp) echo h($mp) . "\n";
+                if (count($reconcileReport['missing']) > 50) echo '… 其余 ' . (count($reconcileReport['missing']) - 50) . " 条\n";
+            ?></div>
+        <?php endif; ?>
+    </div>
+    <?php else: ?>
+    <div class="tip" style="margin-top:12px;">
+        💡 完成一次<strong>完整扫描且无扫描失败目录</strong>的同步后，会在这里显示新增 / 变化 / 远端缺失 / 未变对账报告。
+    </div>
+    <?php endif; ?>
 
     <div class="sync-msg" id="sync_msg"></div>
 
@@ -379,17 +490,26 @@ th{color:#94a3b8;font-weight:600;font-size:12px;}
 <script>
 (function () {
     const $ = id => document.getElementById(id);
+    const CSRF = (document.querySelector('meta[name="csrf-token"]') || {}).content || '';
     let running = false, timer = null;
 
+    function apiFetch(url, options = {}) {
+        const method = (options.method || 'GET').toUpperCase();
+        const headers = Object.assign({ 'Accept': 'application/json' }, options.headers || {});
+        if (method !== 'GET' && method !== 'HEAD') headers['X-CSRF-Token'] = CSRF;
+        return fetch(url, Object.assign({}, options, { method, headers }));
+    }
+
     // ---- 加载配置 & 初始状态 ----
-    fetch('sync_webdav.php?action=config').then(r => r.json()).then(d => {
+    apiFetch('sync_webdav.php?action=config').then(r => r.json()).then(d => {
         if (!d.error && d.config) {
             $('sync_whitelist').value = d.config.whitelist || '';
             $('sync_blacklist').value = d.config.blacklist || '';
             $('sync_quality').value = d.config.quality || '30';
             $('sync_max_width').value = d.config.max_width || '300';
+            $('sync_deletion_policy').value = d.config.deletion_policy || 'report';
         }
-    });
+    }).catch(() => {});
     refreshStatus();
 
     function setMsg(text, ok) {
@@ -411,16 +531,19 @@ th{color:#94a3b8;font-weight:600;font-size:12px;}
 
     // ---- 保存配置 ----
     $('btn_save_cfg').addEventListener('click', () => {
+        const policy = $('sync_deletion_policy').value;
+        if (policy === 'delete_local' && !confirm('⚠️ 已选择「清理 manifest 并删除本地图片」：完整扫描后远端已删除的文件会被自动删除本地副本。确定保存？')) return;
         const body = new URLSearchParams();
         body.append('whitelist', $('sync_whitelist').value);
         body.append('blacklist', $('sync_blacklist').value);
         body.append('quality', $('sync_quality').value);
         body.append('max_width', $('sync_max_width').value);
-        fetch('sync_webdav.php?action=config', {method: 'POST', body})
+        body.append('deletion_policy', policy);
+        apiFetch('sync_webdav.php?action=config', {method: 'POST', body})
             .then(r => r.json()).then(d => {
                 if (d.ok) { setMsg('✅ 配置已保存', true); logLine('配置已保存'); }
                 else setMsg('❌ ' + (d.error || '保存失败'), false);
-            });
+            }).catch(() => setMsg('❌ 保存失败', false));
     });
 
     // ---- 开始 / 继续 ----
@@ -433,12 +556,12 @@ th{color:#94a3b8;font-weight:600;font-size:12px;}
         $('sync_progress').style.display = '';
         $('sync_log').textContent = '';
         logLine((full ? '全量同步' : '增量同步') + '任务启动…');
-        fetch('sync_webdav.php?action=list' + (full ? '&full=1' : ''))
+        apiFetch('sync_webdav.php?action=list' + (full ? '&full=1' : ''), {method: 'POST'})
             .then(r => r.json()).then(d => {
                 if (d.error) { setMsg('❌ ' + d.error, false); stop(); return; }
                 logLine('任务已建立，开始处理');
                 pump();
-            });
+            }).catch(() => { setMsg('❌ 启动请求失败', false); stop(); });
     }
 
     $('btn_start').addEventListener('click', () => startSync(false));
@@ -449,16 +572,16 @@ th{color:#94a3b8;font-weight:600;font-size:12px;}
     });
 
     $('btn_cancel').addEventListener('click', () => {
-        fetch('sync_webdav.php?action=cancel').then(() => {
-            logLine('已请求取消，等待当前批次结束…');
+        apiFetch('sync_webdav.php?action=cancel', {method: 'POST'}).then(r => r.json()).then(d => {
+            logLine(d && d.ok ? '已请求取消，等待当前批次结束…' : '取消请求失败');
             setTimeout(() => { if (timer) { clearTimeout(timer); timer = null; } refreshStatus(); }, 2000);
-        });
+        }).catch(() => logLine('取消请求失败'));
     });
 
     // ---- 分批轮询 ----
     function pump() {
         if (!running) return;
-        fetch('sync_webdav.php?action=run')
+        apiFetch('sync_webdav.php?action=run', {method: 'POST'})
             .then(r => r.json()).then(d => {
                 if (d.error) { setMsg('❌ ' + d.error, false); stop(); return; }
                 updateUI(d);
@@ -497,7 +620,7 @@ th{color:#94a3b8;font-weight:600;font-size:12px;}
     }
 
     function refreshStatus() {
-        fetch('sync_webdav.php?action=status').then(r => r.json()).then(d => {
+        apiFetch('sync_webdav.php?action=status').then(r => r.json()).then(d => {
             if (!d.error && d.phase && d.phase !== 'idle') {
                 $('sync_progress').style.display = '';
                 updateUI(d);

@@ -105,6 +105,16 @@ STORAGE_MODE=webdav   # WebDAV 同步模式
 - gif:直接复制保留动画(转 webp 会丢动画)
 - md/txt 等:原样复制
 
+### 远端删除对账
+- 每次同步扫描都会记录观察到的远端文件;只有「完整扫描且无失败目录」的同步完成后才会生成对账报告:
+  新增 / 变化 / 远端缺失 / 未变。
+- 默认策略 **`report`(仅报告)**:不会删除本地图片，也不会自动改 manifest;可在 admin 面板查看远端缺失列表。
+- 可配置策略:
+  - `prune_manifest`:完整扫描后自动从 manifest 移除远端已不存在的条目(保留本地图片)
+  - `delete_local`:完整扫描后自动移除 manifest 条目并删除对应本地图片(危险，保存配置时需二次确认)
+- 也可在 admin 面板点击「🧹 清理孤立 manifest 条目」:仅按最近一次完整扫描报告清理 manifest 条目，**不会删除本地图片**;同步任务运行中不允许清理。
+- 中断/取消/存在扫描失败目录的任务不会进行删除判定，避免把未扫描到的文件误判为远端删除。
+
 ---
 
 ## 🏗️ 技术架构
@@ -112,13 +122,18 @@ STORAGE_MODE=webdav   # WebDAV 同步模式
 ### 后端
 | 文件 | 功能 |
 |------|------|
-| `api.php` | **统一接口**:目录树 / 图片列表 / 搜索 / README / 缩略图 / 原图 |
-| `admin.php` | Admin 管理面板(缓存状态与管理 + WebDAV 同步任务) |
-| `sync_webdav.php` | WebDAV 同步引擎(远程原图 → 本地 webp_cache,增量/全量) |
+| `api.php` | **统一接口**:目录树 / 图片列表 / 搜索 / README / 缩略图 / 原图(路径校验、并发缓存锁、流式代理) |
+| `admin.php` | Admin 管理面板(会话/CSRF、缓存状态与管理、WebDAV 同步任务、删除对账报告) |
+| `sync_webdav.php` | WebDAV 同步引擎(原子任务锁、原子写入、增量/全量、远端删除对账) |
+| `lib/fs.php` | 原子文件写入 / JSON 读写 / flock 文件锁 |
+| `lib/paths.php` | 统一相对路径校验、realpath 根目录约束、符号链接防护 |
+| `lib/webdav.php` | WebDAV 客户端(TLS 校验、安全重定向、PROPFIND/下载、流式原图代理) |
+| `lib/security.php` | 安全会话 Cookie、CSRF、登录限流 |
+| `lib/sync.php` | 同步对账纯函数与孤立 manifest 清理 |
 | `env.php` | 轻量 .env 加载器 |
 | `.env` / `.env.example` | 环境配置(WebDAV 凭据、ADMIN_TOKEN、STORAGE_MODE),复制 example 为 .env 填写 |
-| `.htaccess` | 拦截 .env、缓存文件的直接访问(Apache 环境) |
-| `.gitignore` | 忽略 .env、运行时缓存等,防止误提交 |
+| `.htaccess` | 拒绝所有点文件与私有运行时文件直接访问(仅放行 `.well-known/`),兼容 Apache |
+| `.gitignore` | 忽略 .env、运行时缓存/锁等,防止误提交 |
 
 `api.php` 动作一览:
 
@@ -168,12 +183,53 @@ cp .env.example .env
 #    - 设置 ADMIN_TOKEN(后台管理口令,请改成随机字符串)
 #    - 设置 STORAGE_MODE=local(本地原图模式)
 #    - 若用 WebDAV 同步模式,再填 WEBDAV_BASE_URL / WEBDAV_USERNAME / WEBDAV_PASSWORD
-# 3. 把项目放到 PHP 服务器目录(Apache / Nginx / PHP 内置服务器均可)
+# 3. 把项目放到 PHP 服务器目录(Apache / Nginx 均可;PHP 内置服务器仅用于本地开发)
 # 4. 在 webp_cache/ 下新建子文件夹,放入图片 / README(根目录文件不会显示,结构见下)
-# 5. 启动服务
+# 5. 启动服务(仅本地开发示例)
 php -S localhost:8080 -t .
 # 6. 浏览器打开 http://localhost:8080
 # 7. 管理面板 http://localhost:8080/admin.php(登录口令即 .env 中的 ADMIN_TOKEN)
+```
+
+### Web 服务器安全配置(必读)
+
+项目会在站点根目录产生私有运行时文件:`.env`、`.folder_tree_cache.json`、`.images_meta_cache.json`、`.name_index_cache.json`、`.sync_config.json`、`.sync_state.json`、`.sync_manifest.json`、`.sync_reconcile.json`、`.sync_cancel.json`、`.login_throttle.json` 以及各类 `.lock` / 临时文件。
+
+- **Apache**:项目自带 `.htaccess` 已拒绝所有点文件与点目录(仅放行 `.well-known/`)并显式拒绝 `env.php`;需确认 Apache 允许 `.htaccess` 生效(`AllowOverride All` 或至少 `FileInfo Options`)。
+- **Nginx**:不会读取 `.htaccess`,请务必在站点配置中添加等价规则:
+
+```nginx
+# 拒绝所有点文件/点目录,仅放行 .well-known
+location ~ /\.(?!well-known/) {
+    deny all;
+    return 404;
+}
+# 拒绝环境加载器
+location = /env.php {
+    deny all;
+    return 404;
+}
+```
+
+- **PHP 内置服务器(`php -S`)**:仅用于本地开发/调试,不读取 `.htaccess`,会直接暴露 `.env` 和同步状态文件,**切勿用于生产或公网环境**。
+- 建议生产环境通过 HTTPS 访问(安全 Cookie 会仅在 HTTPS 下启用 `Secure` 属性)。
+
+### 部署后验证
+
+```bash
+# 以下请求都应返回 403/404,而不是文件内容
+curl -i https://your.site/.env
+curl -i https://your.site/.sync_state.json
+curl -i https://your.site/env.php
+```
+
+### 自动化测试
+
+```bash
+# 单元测试：路径校验、原子写入/锁、对账与 manifest 清理、WebDAV 工具、CSRF/限流
+php tests/run_tests.php
+# HTTP 集成测试（需 curl / gd 扩展）：路径穿越、流式原图代理、会话/CSRF、同步/对账/清理
+php tests/http_integration.php
 ```
 
 ### 目录结构要求
@@ -234,8 +290,18 @@ export const CONFIG = {
 | `STORAGE_MODE` | 存储模式:`local`(本地原图,直接展示) / `webdav`(从远程 WebDAV 同步) |
 | `WEBDAV_BASE_URL` | 原图代理的远程 WebDAV 根目录(含空格/中文会自动编码,仅 webdav 模式) |
 | `WEBDAV_USERNAME` / `WEBDAV_PASSWORD` | WebDAV 凭据 |
-| `ADMIN_TOKEN` | Admin 面板管理口令 |
-| `SYNC_BATCH_SIZE` | 同步每批处理文件数(白名单/黑名单/质量/最大宽度请在 admin 面板设置) |
+| `WEBDAV_CA_BUNDLE` | 可选:自定义 CA 证书 bundle 路径(默认使用系统 CA,所有 WebDAV 请求默认校验证书与主机名) |
+| `WEBDAV_INSECURE_TLS` | 仅开发/自签证书环境:设为 `1` 可跳过 TLS 校验(默认 `0`,开启后 Admin 面板会显示警告) |
+| `ADMIN_TOKEN` | Admin 面板管理口令(强随机值) |
+| `SYNC_BATCH_SIZE` | 同步每批处理文件数(白名单/黑名单/质量/最大宽度/删除策略请在 admin 面板设置) |
+
+### 同步与安全行为说明
+
+- 同步状态修改接口(`list` / `run` / `cancel` / 保存配置)仅接受 `POST`,并校验会话绑定 CSRF Token;`status` 与配置读取保持 `GET`。
+- 同步任务使用原子锁:同一时间只允许一个同步任务/worker(Web 与 CLI 共用锁),重复启动返回冲突,不会覆盖正在运行的任务。
+- state / manifest / config / 对账报告与转换后的图片均通过临时文件 + 原子替换写入,中断不会留下截断 JSON 或损坏图片。
+- Admin 登录成功后轮换 Session ID,Cookie 使用 `HttpOnly` / `SameSite=Lax`,HTTPS 下自动加 `Secure`;支持空闲/绝对超时、退出销毁会话与失败登录渐进延迟。
+- 所有文件路径通过 `realpath` + 目录边界校验并拒绝符号链接逃逸;原图代理流式转发、支持 `Range`/`HEAD` 与 `416`。
 
 ---
 

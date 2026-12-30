@@ -18,6 +18,9 @@
  */
 
 require_once __DIR__ . '/env.php';
+require_once __DIR__ . '/lib/fs.php';
+require_once __DIR__ . '/lib/paths.php';
+require_once __DIR__ . '/lib/webdav.php';
 
 $env = loadEnv();
 $storageMode = strtolower(trim((string)($env['STORAGE_MODE'] ?? 'webdav')));
@@ -32,6 +35,8 @@ $nameIndexFile = __DIR__ . '/.name_index_cache.json';
 if (!is_dir($cacheDir)) {
     @mkdir($cacheDir, 0755, true);
 }
+$cacheReal = realpath($cacheDir);
+if ($cacheReal === false) $cacheReal = $cacheDir;
 
 // 缓存过期时间：30 天（前端「清除缓存」/admin 可强制重建）
 $treeCacheTtl = 30 * 24 * 3600;
@@ -49,35 +54,39 @@ function api_format_file_size($bytes) {
     return $bytes . ' B';
 }
 
-/** 读取带时间戳的缓存文件（过期返回 null） */
+/** 读取带时间戳的缓存文件（过期或损坏返回 null） */
 function api_read_cache($cacheFile, $ttl) {
-    if (!file_exists($cacheFile)) return null;
-    $data = json_decode(file_get_contents($cacheFile), true);
-    if (!$data || !isset($data['timestamp'])) return null;
+    if (!is_file($cacheFile)) return null;
+    $corrupt = false;
+    $data = ib_read_json($cacheFile, $corrupt);
+    if (!is_array($data) || !isset($data['timestamp']) || !is_int($data['timestamp'])) return null;
     if (time() - $data['timestamp'] > $ttl) return null;
     return $data;
 }
 
-/** 写入带时间戳的缓存文件 */
+/** 原子写入带时间戳的缓存文件 */
 function api_write_cache($cacheFile, $payload) {
-    @file_put_contents($cacheFile, json_encode(['timestamp' => time(), 'data' => $payload]));
+    return ib_write_json_atomic($cacheFile, ['timestamp' => time(), 'data' => $payload]);
 }
 
 /** 图片元数据缓存（key -> ['timestamp'=>.., 'images'=>..]） */
 function api_read_meta_cache($file) {
-    if (!file_exists($file)) return [];
-    $data = json_decode(file_get_contents($file), true);
-    return is_array($data) ? $data : [];
+    if (!is_file($file)) return [];
+    $corrupt = false;
+    $data = ib_read_json($file, $corrupt);
+    if (is_array($data)) return $data;
+    if ($corrupt) error_log('[image_browser] meta cache corrupt, will rebuild: ' . $file);
+    return [];
 }
 function api_write_meta_cache($file, $data) {
-    @file_put_contents($file, json_encode($data));
+    return ib_write_json_atomic($file, $data);
 }
 
 // ============================================================
 // 目录树 / 列表 / 索引构建
 // ============================================================
-/** 单次遍历构建文件夹树（只含文件夹节点），同时累加图片数 */
-function api_build_folder_tree($dir, $baseDir) {
+/** 单次遍历构建文件夹树（只含文件夹节点），同时累加图片数；跳过符号链接 */
+function api_build_folder_tree($dir, $baseDir, $rootReal) {
     $children = [];
     $imageCount = 0;
     $items = @scandir($dir);
@@ -85,18 +94,21 @@ function api_build_folder_tree($dir, $baseDir) {
 
     foreach ($items as $item) {
         if ($item === '.' || $item === '..') continue;
-        $fullPath = $dir . '/' . $item;
+        $fullPath = $dir . DIRECTORY_SEPARATOR . $item;
+        if (is_link($fullPath)) continue; // 不跟随符号链接，防止逃逸/环路
         if (is_dir($fullPath)) {
-            $sub = api_build_folder_tree($fullPath, $baseDir);
+            if (!ib_is_safe_traversal_dir($rootReal, $fullPath)) continue;
+            $sub = api_build_folder_tree($fullPath, $baseDir, $rootReal);
             $imageCount += $sub['imageCount'];
             $children[] = [
                 'name' => $item,
-                'path' => str_replace($baseDir . '/', '', $fullPath),
+                'path' => ib_relative_path($baseDir, $fullPath),
                 'type' => 'folder',
                 'children' => $sub['children'],
                 'imageCount' => $sub['imageCount'],
             ];
         } elseif (preg_match('/\.(webp|jpg|jpeg|png|gif)$/i', $item)) {
+            if (!ib_is_safe_traversal_file($rootReal, $fullPath)) continue;
             $imageCount++;
         }
     }
@@ -112,48 +124,57 @@ function api_tree_has_files($nodes) {
     return false;
 }
 
-/** 文件夹内图片完整元数据（含尺寸） */
-function api_get_all_images($dir, $baseDir) {
+/** 文件夹内图片完整元数据（含尺寸）；跳过符号链接 */
+function api_get_all_images($dir, $baseDir, $rootReal) {
     $images = [];
-    $items = scandir($dir);
+    $items = @scandir($dir);
+    if ($items === false) return $images;
     foreach ($items as $item) {
         if ($item === '.' || $item === '..') continue;
-        $fullPath = $dir . '/' . $item;
-        $relativePath = str_replace($baseDir . '/', '', $fullPath);
+        $fullPath = $dir . DIRECTORY_SEPARATOR . $item;
+        if (is_link($fullPath)) continue;
         if (is_dir($fullPath)) {
-            $images = array_merge($images, api_get_all_images($fullPath, $baseDir));
+            if (!ib_is_safe_traversal_dir($rootReal, $fullPath)) continue;
+            $images = array_merge($images, api_get_all_images($fullPath, $baseDir, $rootReal));
         } elseif (preg_match('/\.(webp|jpg|jpeg|png|gif)$/i', $item)) {
-            list($width, $height) = @getimagesize($fullPath);
-            $size = filesize($fullPath);
+            if (!ib_is_safe_traversal_file($rootReal, $fullPath)) continue;
+            $info = @getimagesize($fullPath);
+            list($width, $height) = $info ? $info : [false, false];
+            $size = @filesize($fullPath);
+            if ($size === false) $size = 0;
+            $mtime = @filemtime($fullPath);
             $images[] = [
                 'name' => $item,
-                'path' => $relativePath,
+                'path' => ib_relative_path($baseDir, $fullPath),
                 'width' => $width ?: 800,
                 'height' => $height ?: 600,
                 'size' => $size,
                 'sizeFormatted' => api_format_file_size($size),
                 'format' => strtoupper(pathinfo($item, PATHINFO_EXTENSION)),
-                'modified' => filemtime($fullPath),
+                'modified' => $mtime ?: 0,
             ];
         }
     }
     return $images;
 }
 
-/** 轻量文件名索引（搜索专用，不做 getimagesize） */
-function api_build_name_index($dir, $baseDir) {
+/** 轻量文件名索引（搜索专用，不做 getimagesize）；跳过符号链接 */
+function api_build_name_index($dir, $baseDir, $rootReal) {
     $images = [];
     $items = @scandir($dir);
     if ($items === false) return $images;
     foreach ($items as $item) {
         if ($item === '.' || $item === '..') continue;
-        $fullPath = $dir . '/' . $item;
+        $fullPath = $dir . DIRECTORY_SEPARATOR . $item;
+        if (is_link($fullPath)) continue;
         if (is_dir($fullPath)) {
-            $images = array_merge($images, api_build_name_index($fullPath, $baseDir));
+            if (!ib_is_safe_traversal_dir($rootReal, $fullPath)) continue;
+            $images = array_merge($images, api_build_name_index($fullPath, $baseDir, $rootReal));
         } elseif (preg_match('/\.(webp|jpg|jpeg|png|gif)$/i', $item)) {
+            if (!ib_is_safe_traversal_file($rootReal, $fullPath)) continue;
             $images[] = [
                 'name' => $item,
-                'path' => str_replace($baseDir . '/', '', $fullPath),
+                'path' => ib_relative_path($baseDir, $fullPath),
                 'size' => @filesize($fullPath),
                 'format' => strtoupper(pathinfo($item, PATHINFO_EXTENSION)),
             ];
@@ -190,26 +211,32 @@ function api_match_search_keyword($name, $keyword) {
 // ============================================================
 // 图片输出：本地文件 / 远程 WebDAV 代理
 // ============================================================
-/** 直接读取 webp_cache 内的本地文件 */
+/** 直接读取 webp_cache 内的本地文件（严格路径校验 + HEAD 支持） */
 function api_serve_local_image($cacheDir, $path, $allowWebpFallback = false) {
     if ($path === '') { http_response_code(400); echo 'Missing path parameter'; exit; }
-
-    $decoded = ltrim(rawurldecode($path), '/');
-    if (strpos($decoded, '..') !== false) { http_response_code(403); exit; }
 
     $cacheReal = realpath($cacheDir);
     if ($cacheReal === false) { http_response_code(404); exit; }
 
+    $norm = ib_normalize_relative_path($path, false);
+    if ($norm === false) { http_response_code(403); echo 'Invalid path'; exit; }
+
     // 原图接口路径可能被前端去掉末尾 .webp，本地原图本身可能是 .webp → 补 .webp 兜底
-    $candidates = [$decoded];
-    if ($allowWebpFallback && substr($decoded, -5) !== '.webp') $candidates[] = $decoded . '.webp';
+    $candidates = [$norm];
+    if ($allowWebpFallback && substr($norm, -5) !== '.webp') $candidates[] = $norm . '.webp';
 
     $realPath = false;
+    $hadOutside = false;
     foreach ($candidates as $c) {
-        $rp = realpath($cacheReal . '/' . $c);
-        if ($rp !== false && strpos($rp, $cacheReal) === 0 && is_file($rp)) { $realPath = $rp; break; }
+        $err = null;
+        $rp = ib_resolve_under_root($cacheReal, $c, $err);
+        if ($rp !== false && is_file($rp)) { $realPath = $rp; break; }
+        if ($err === 'outside') $hadOutside = true;
     }
-    if ($realPath === false) { http_response_code(404); exit; }
+    if ($realPath === false) {
+        http_response_code($hadOutside ? 403 : 404);
+        exit;
+    }
 
     $mimeTypes = [
         'webp' => 'image/webp', 'jpg' => 'image/jpeg', 'jpeg' => 'image/jpeg',
@@ -219,33 +246,13 @@ function api_serve_local_image($cacheDir, $path, $allowWebpFallback = false) {
     header('Content-Type: ' . ($mimeTypes[$ext] ?? 'application/octet-stream'));
     header('Content-Length: ' . filesize($realPath));
     header('Cache-Control: public, max-age=86400');
+    $method = strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? 'GET'));
+    if ($method === 'HEAD') exit;
     readfile($realPath);
     exit;
 }
 
-/** URL 分段编码（已含合法 %xx 的段原样保留，避免二次编码） */
-function api_ensure_url_encoded($seg) {
-    return preg_match('/%(?:[0-9A-Fa-f]{2})/', $seg) ? $seg : rawurlencode($seg);
-}
-/** 编码完整 WebDAV URL（仅编码路径部分，保留 scheme/host/port） */
-function api_encode_webdav_url($base, $extraPath = '') {
-    $parts = parse_url($base);
-    if ($parts === false || !isset($parts['scheme'], $parts['host'])) {
-        return rtrim($base, '/') . ($extraPath !== '' ? '/' . ltrim($extraPath, '/') : '');
-    }
-    $path = $parts['path'] ?? '';
-    if ($extraPath !== '') $path = rtrim($path, '/') . '/' . ltrim($extraPath, '/');
-    $segs = [];
-    foreach (explode('/', $path) as $seg) $segs[] = api_ensure_url_encoded($seg);
-    $enc = $parts['scheme'] . '://' . $parts['host'];
-    if (isset($parts['port'])) $enc .= ':' . $parts['port'];
-    $enc .= implode('/', $segs);
-    if (isset($parts['query']))    $enc .= '?' . $parts['query'];
-    if (isset($parts['fragment'])) $enc .= '#' . $parts['fragment'];
-    return $enc;
-}
-
-/** webdav 模式：代理远程原图 */
+/** webdav 模式：流式代理远程原图（支持 Range / HEAD，拒绝跨源重定向） */
 function api_proxy_remote_original($path, $env) {
     $remoteBase = $env['WEBDAV_BASE_URL'] ?? '';
     $user = $env['WEBDAV_USERNAME'] ?? '';
@@ -256,60 +263,23 @@ function api_proxy_remote_original($path, $env) {
         echo 'api.php: 缺少 WebDAV 配置，请在 .env 设置 WEBDAV_BASE_URL / WEBDAV_USERNAME / WEBDAV_PASSWORD';
         exit;
     }
-    if ($path === '') { http_response_code(400); echo 'Missing path parameter'; exit; }
+    if ($path === '') { http_response_code(400); header('Content-Type: text/plain; charset=utf-8'); echo 'Missing path parameter'; exit; }
 
-    $decodedPath = ltrim(rawurldecode($path), '/');
-    if (strpos($decodedPath, '..') !== false) { http_response_code(403); exit; }
-
-    $targetUrl = api_encode_webdav_url($remoteBase, $decodedPath);
-
-    $headers = [];
-    if (isset($_SERVER['HTTP_RANGE'])) $headers[] = 'Range: ' . $_SERVER['HTTP_RANGE'];
-    $headers[] = 'Authorization: Basic ' . base64_encode($user . ':' . $pass);
-
-    $ch = curl_init();
-    curl_setopt_array($ch, [
-        CURLOPT_URL => $targetUrl,
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_FOLLOWLOCATION => true,
-        CURLOPT_MAXREDIRS => 5,
-        CURLOPT_TIMEOUT => 30,
-        CURLOPT_CONNECTTIMEOUT => 10,
-        CURLOPT_HTTPHEADER => $headers,
-        CURLOPT_HEADER => true,
-        CURLOPT_SSL_VERIFYPEER => false,
-        CURLOPT_SSL_VERIFYHOST => false,
-        CURLOPT_HTTPAUTH => CURLAUTH_BASIC,
-        CURLOPT_USERPWD => $user . ':' . $pass,
-    ]);
-    $response = curl_exec($ch);
-    $errno = curl_errno($ch);
-    $error = curl_error($ch);
-    $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    $headerSize = curl_getinfo($ch, CURLINFO_HEADER_SIZE);
-    curl_close($ch);
-
-    if ($errno) {
-        http_response_code(502);
-        echo "Proxy error: $error";
+    $norm = ib_normalize_relative_path($path, false);
+    if ($norm === false) {
+        http_response_code(403);
+        header('Content-Type: text/plain; charset=utf-8');
+        echo 'Invalid path';
         exit;
     }
 
-    $headerStr = substr($response, 0, $headerSize);
-    $body = substr($response, $headerSize);
-    foreach (explode("\r\n", $headerStr) as $h) {
-        if (stripos($h, 'Content-Type:') === 0 ||
-            stripos($h, 'Content-Length:') === 0 ||
-            stripos($h, 'Accept-Ranges:') === 0 ||
-            stripos($h, 'Content-Range:') === 0 ||
-            stripos($h, 'Cache-Control:') === 0 ||
-            stripos($h, 'ETag:') === 0 ||
-            stripos($h, 'Last-Modified:') === 0) {
-            header($h);
-        }
+    $targetUrl = ib_encode_webdav_url($remoteBase, $norm);
+    $method = strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? 'GET'));
+    $range = isset($_SERVER['HTTP_RANGE']) ? (string)$_SERVER['HTTP_RANGE'] : null;
+    $result = ib_webdav_proxy_original($env, $targetUrl, $method, $range);
+    if (!$result['ok'] && $result['error'] !== '') {
+        error_log('[image_browser] original proxy: ' . $result['error']);
     }
-    http_response_code($httpCode === 206 ? 206 : $httpCode);
-    echo $body;
     exit;
 }
 
@@ -320,7 +290,14 @@ if ($action === 'thumb' || $action === 'original') {
     header('Access-Control-Allow-Origin: *');
     header('Access-Control-Allow-Methods: GET, HEAD, OPTIONS');
     header('Access-Control-Allow-Headers: Range');
-    if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'OPTIONS') { http_response_code(200); exit; }
+    header('Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges, ETag');
+    $method = strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? 'GET'));
+    if ($method === 'OPTIONS') { http_response_code(200); exit; }
+    if ($method !== 'GET' && $method !== 'HEAD') {
+        http_response_code(405);
+        header('Allow: GET, HEAD, OPTIONS');
+        exit;
+    }
 
     $path = isset($_GET['path']) ? (string)$_GET['path'] : '';
 
@@ -356,7 +333,7 @@ if ($action === 'getTree') {
     $forceRefresh = isset($_GET['refresh']) && $_GET['refresh'] === 'true';
     if (!$forceRefresh) {
         $cached = api_read_cache($treeCacheFile, $treeCacheTtl);
-        if ($cached !== null && isset($cached['data']) && !api_tree_has_files($cached['data'])) {
+        if ($cached !== null && isset($cached['data']) && is_array($cached['data']) && !api_tree_has_files($cached['data'])) {
             echo json_encode([
                 'success' => true,
                 'tree' => $cached['data'],
@@ -366,8 +343,27 @@ if ($action === 'getTree') {
             exit;
         }
     }
-    $built = api_build_folder_tree($cacheDir, $cacheDir);
-    api_write_cache($treeCacheFile, $built['children']);
+
+    $lock = ib_lock_acquire($treeCacheFile . '.lock', true, LOCK_EX);
+    // 双重检查：若前一个并发请求刚重建完，直接复用其结果
+    if ($lock && !$forceRefresh) {
+        $cached = api_read_cache($treeCacheFile, $treeCacheTtl);
+        if ($cached !== null && isset($cached['data']) && is_array($cached['data']) && !api_tree_has_files($cached['data'])) {
+            ib_lock_release($lock);
+            echo json_encode([
+                'success' => true,
+                'tree' => $cached['data'],
+                'cached' => true,
+                'timestamp' => $cached['timestamp'],
+            ]);
+            exit;
+        }
+    }
+    $built = api_build_folder_tree($cacheReal, $cacheReal, $cacheReal);
+    if ($lock) {
+        api_write_cache($treeCacheFile, $built['children']);
+        ib_lock_release($lock);
+    }
     echo json_encode([
         'success' => true,
         'tree' => $built['children'],
@@ -380,28 +376,59 @@ if ($action === 'getTree') {
 // ---------- 图片列表 ----------
 if ($action === 'getImages') {
     $folderPath = isset($_GET['path']) ? (string)$_GET['path'] : '';
-    $targetDir = $cacheDir . ($folderPath ? '/' . $folderPath : '');
-    if (!is_dir($targetDir)) { echo json_encode(['error' => 'Directory not found']); exit; }
+    $normFolder = ib_normalize_relative_path($folderPath, true);
+    if ($normFolder === false) {
+        http_response_code(403);
+        echo json_encode(['error' => 'Invalid path']);
+        exit;
+    }
+    $pathErr = null;
+    $targetDir = ib_resolve_under_root($cacheReal, $normFolder, $pathErr);
+    if ($targetDir === false) {
+        if ($pathErr === 'invalid' || $pathErr === 'outside') {
+            http_response_code(403);
+            echo json_encode(['error' => 'Invalid path']);
+        } else {
+            http_response_code(404);
+            echo json_encode(['error' => 'Directory not found']);
+        }
+        exit;
+    }
+    if (!is_dir($targetDir)) {
+        http_response_code(404);
+        echo json_encode(['error' => 'Directory not found']);
+        exit;
+    }
 
     $cache = api_read_meta_cache($metaCacheFile);
-    $key = 'imgs:' . md5($folderPath);
-    if (isset($cache[$key]) && time() - $cache[$key]['timestamp'] <= $metaCacheTtl) {
+    $key = 'imgs:' . md5($normFolder);
+    if (isset($cache[$key]) && is_array($cache[$key]) && isset($cache[$key]['timestamp'], $cache[$key]['images'])
+        && time() - (int)$cache[$key]['timestamp'] <= $metaCacheTtl) {
         echo json_encode([
             'success' => true,
             'images' => $cache[$key]['images'],
-            'path' => $folderPath,
+            'path' => $normFolder,
             'cached' => true,
             'timestamp' => $cache[$key]['timestamp'],
         ]);
         exit;
     }
-    $images = api_get_all_images($targetDir, $cacheDir);
-    $cache[$key] = ['timestamp' => time(), 'images' => $images];
-    api_write_meta_cache($metaCacheFile, $cache);
+    $images = api_get_all_images($targetDir, $cacheReal, $cacheReal);
+
+    // 锁内重读再写，避免并发更新不同目录时互相覆盖
+    $lock = ib_lock_acquire($metaCacheFile . '.lock', true, LOCK_EX);
+    if ($lock) {
+        $fresh = api_read_meta_cache($metaCacheFile);
+        $fresh[$key] = ['timestamp' => time(), 'images' => $images];
+        api_write_meta_cache($metaCacheFile, $fresh);
+        ib_lock_release($lock);
+    } else {
+        error_log('[image_browser] meta cache lock failed, response served without cache update');
+    }
     echo json_encode([
         'success' => true,
         'images' => $images,
-        'path' => $folderPath,
+        'path' => $normFolder,
         'cached' => false,
         'timestamp' => time(),
     ]);
@@ -412,15 +439,29 @@ if ($action === 'getImages') {
 if ($action === 'search') {
     $keyword = isset($_GET['keyword']) ? (string)$_GET['keyword'] : '';
     $cached = api_read_cache($nameIndexFile, $metaCacheTtl);
-    if ($cached === null || !isset($cached['data'])) {
-        $allImages = api_build_name_index($cacheDir, $cacheDir);
-        api_write_cache($nameIndexFile, $allImages);
-    } else {
+    $allImages = null;
+    if ($cached !== null && isset($cached['data']) && is_array($cached['data'])) {
         $allImages = $cached['data'];
+    }
+    if ($allImages === null) {
+        $lock = ib_lock_acquire($nameIndexFile . '.lock', true, LOCK_EX);
+        if ($lock) {
+            // 双重检查，避免并发重复构建大型索引
+            $cached = api_read_cache($nameIndexFile, $metaCacheTtl);
+            if ($cached !== null && isset($cached['data']) && is_array($cached['data'])) {
+                $allImages = $cached['data'];
+            } else {
+                $allImages = api_build_name_index($cacheReal, $cacheReal, $cacheReal);
+                api_write_cache($nameIndexFile, $allImages);
+            }
+            ib_lock_release($lock);
+        } else {
+            $allImages = api_build_name_index($cacheReal, $cacheReal, $cacheReal);
+        }
     }
     if ($keyword !== '') {
         $allImages = array_values(array_filter($allImages, function ($img) use ($keyword) {
-            return api_match_search_keyword($img['name'], $keyword);
+            return isset($img['name']) && api_match_search_keyword($img['name'], $keyword);
         }));
     }
     echo json_encode(['success' => true, 'images' => $allImages]);
@@ -432,19 +473,25 @@ if ($action === 'readme') {
     $requestPath = isset($_GET['path']) ? (string)$_GET['path'] : '';
     if ($requestPath === '') { http_response_code(400); echo json_encode(['error' => 'Missing path parameter']); exit; }
 
-    $requestPath = urldecode($requestPath);
-    $requestPath = preg_replace('#/+#', '/', $requestPath);
-    $requestPath = trim($requestPath, '/');
-    if (strpos($requestPath, '..') !== false || strpos($requestPath, '\\') !== false) {
+    $norm = ib_normalize_relative_path($requestPath, false);
+    if ($norm === false) {
         http_response_code(403);
         echo json_encode(['error' => 'Path traversal not allowed']);
         exit;
     }
-
-    $fullPath = realpath($cacheDir);
-    if ($fullPath === false) { http_response_code(404); echo json_encode(['error' => 'Cache root not found']); exit; }
-    $targetDir = realpath($fullPath . '/' . $requestPath);
-    if ($targetDir === false || strpos($targetDir, $fullPath) !== 0) {
+    $pathErr = null;
+    $targetDir = ib_resolve_under_root($cacheReal, $norm, $pathErr);
+    if ($targetDir === false) {
+        if ($pathErr === 'invalid' || $pathErr === 'outside') {
+            http_response_code(403);
+            echo json_encode(['error' => 'Path traversal not allowed']);
+        } else {
+            http_response_code(404);
+            echo json_encode(['error' => 'Folder not found']);
+        }
+        exit;
+    }
+    if (!is_dir($targetDir)) {
         http_response_code(404);
         echo json_encode(['error' => 'Folder not found']);
         exit;
@@ -452,18 +499,18 @@ if ($action === 'readme') {
 
     $readmeFiles = ['README.md', 'readme.md', 'README.txt', 'readme.txt', 'README', 'readme'];
     foreach ($readmeFiles as $file) {
-        $filePath = $targetDir . '/' . $file;
-        if (file_exists($filePath) && is_file($filePath)) {
-            $type = strtolower(pathinfo($file, PATHINFO_EXTENSION));
-            if ($type === '') $type = 'txt';
-            echo json_encode([
-                'hasReadme' => true,
-                'type' => $type,
-                'content' => file_get_contents($filePath),
-                'file' => $file,
-            ], JSON_UNESCAPED_UNICODE);
-            exit;
-        }
+        $filePath = $targetDir . DIRECTORY_SEPARATOR . $file;
+        $realFile = realpath($filePath);
+        if ($realFile === false || !ib_path_within_root($cacheReal, $realFile) || !is_file($realFile)) continue;
+        $type = strtolower(pathinfo($file, PATHINFO_EXTENSION));
+        if ($type === '') $type = 'txt';
+        echo json_encode([
+            'hasReadme' => true,
+            'type' => $type,
+            'content' => file_get_contents($realFile),
+            'file' => $file,
+        ], JSON_UNESCAPED_UNICODE);
+        exit;
     }
     echo json_encode(['hasReadme' => false]);
     exit;

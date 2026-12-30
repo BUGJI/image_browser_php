@@ -13,6 +13,17 @@ webp_cache/
 .sync_state.json
 .sync_manifest.json
 .sync_config.json
+.sync_reconcile.json
+.sync_cancel.json
+
+# ===== 安全运行时文件：锁 / 登录限流 =====
+.folder_tree_cache.json.lock
+.images_meta_cache.json.lock
+.name_index_cache.json.lock
+.sync_*.lock
+.login_throttle.json
+.login_throttle.lock
+*.bak.*
 
 # ===== 环境检查工具（检查完删除，避免留在线上） =====
 check_environment.php

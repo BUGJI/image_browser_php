@@ -1,9 +1,21 @@
-# 保护敏感文件不被直接访问
-<FilesMatch "^\.env|^\.env\.example|^env\.php$">
+# 拒绝访问所有以点开头的私有文件/目录（.env、同步状态/配置/清单/锁文件、缓存、临时文件等）
+# 仅显式放行 .well-known/（ACME 等标准公开路径）
+<IfModule mod_rewrite.c>
+    RewriteEngine On
+    RewriteRule (^|/)\.(?!well-known(/|$)) - [F,L]
+</IfModule>
+
+# mod_rewrite 不可用时的兜底：拒绝所有点文件
+<FilesMatch "^\.">
     Require all denied
 </FilesMatch>
 
-# 缓存文件也不允许直接访问
-<FilesMatch "^\.(folder_tree_cache|images_meta_cache|name_index_cache)\.json$">
+# 显式拒绝环境加载器（非点文件）
+<FilesMatch "^env\.php$">
+    Require all denied
+</FilesMatch>
+
+# 显式拒绝私有 JSON 运行时文件（防止旧配置或未启用 mod_rewrite 时泄露）
+<FilesMatch "^\.(env|env\.example|folder_tree_cache|images_meta_cache|name_index_cache|sync_config|sync_state|sync_manifest|sync_reconcile|sync_cancel|login_throttle)\.json$">
     Require all denied
 </FilesMatch>
